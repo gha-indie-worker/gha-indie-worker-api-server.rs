@@ -1,12 +1,10 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::needless_return)]
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-
 use crate::config::ApiConfig;
 use crate::error::ApiError;
 use crate::routes;
+use axum::{routing::get, Json, Router};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportKind {
@@ -92,57 +90,23 @@ fn listener_binding(
     });
 }
 
-fn response_for_path(path: &str) -> Result<(&'static str, &'static str, String), ApiError> {
-    if matches!(path, "/readyz" | "/healthz") {
-        let body =
-            serde_json::to_string(&routes::health::body()).map_err(|_| ApiError::Serialization)?;
-        return Ok(("200 OK", "application/json", body));
-    }
-
-    return Ok((
-        "404 Not Found",
-        "text/plain; charset=utf-8",
-        "not found\n".to_owned(),
-    ));
+pub fn router() -> Router {
+    return Router::new()
+        .route("/healthz", get(|| async { Json(routes::health::body()) }))
+        .route("/readyz", get(|| async { Json(routes::health::body()) }))
+        .route("/v1/catalog", get(|| async { Json(routes::v1::catalog()) }));
 }
 
-fn handle_http_connection(stream: &mut TcpStream) -> Result<(), ApiError> {
-    let mut buffer = [0_u8; 8192];
-    let bytes_read = stream.read(&mut buffer)?;
-    if bytes_read == 0 {
-        return Ok(());
-    }
-
-    let request = String::from_utf8_lossy(&buffer[..bytes_read]);
-    let path = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/");
-    let (status, content_type, body) = response_for_path(path)?;
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-
-    stream.write_all(response.as_bytes())?;
-    stream.flush()?;
+/// Serves until the listener fails. Each connection runs in its own task, so a
+/// client that stalls or disconnects cannot stop the server.
+async fn serve_http(bind: &str) -> Result<(), ApiError> {
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    println!("api Http endpoint {}", listener.local_addr()?);
+    axum::serve(listener, router()).await?;
     return Ok(());
 }
 
-fn serve_http(bind: &str) -> Result<(), ApiError> {
-    let listener = TcpListener::bind(bind)?;
-    println!("api Http endpoint {bind}");
-
-    for connection in listener.incoming() {
-        let mut stream = connection?;
-        handle_http_connection(&mut stream)?;
-    }
-
-    return Ok(());
-}
-
-pub fn run(config: &ApiConfig) -> Result<(), ApiError> {
+pub async fn run(config: &ApiConfig) -> Result<(), ApiError> {
     let plan = startup_plan(config)?;
     for listener in &plan.listeners {
         match listener.transport {
@@ -162,13 +126,18 @@ pub fn run(config: &ApiConfig) -> Result<(), ApiError> {
         .find(|listener| listener.transport == TransportKind::Http)
         .ok_or(ApiError::InvalidConfiguration("GHA_INDIE_WORKER_API_BIND"))?;
 
-    return serve_http(&http.endpoint);
+    return serve_http(&http.endpoint).await;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{response_for_path, startup_plan, ListenerBinding, StartupPlan, TransportKind};
+    use super::{router, startup_plan, ListenerBinding, StartupPlan, TransportKind};
     use crate::{config::ApiConfig, error::ApiError};
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, Method, Request, StatusCode},
+    };
+    use tower::ServiceExt;
 
     #[test]
     fn startup_plan_is_a_pure_ordered_transformation() {
@@ -231,15 +200,101 @@ mod tests {
         assert!(!debug.contains("credential"));
     }
 
-    #[test]
-    fn readiness_is_json_and_unknown_paths_fail_closed() {
-        let (status, content_type, body) = response_for_path("/readyz").expect("ready response");
-        assert_eq!(status, "200 OK");
-        assert_eq!(content_type, "application/json");
-        assert!(body.contains("\"ok\":true"));
+    async fn request(method: Method, path: &str) -> (StatusCode, String, Vec<u8>) {
+        let response = router()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router response");
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body")
+            .to_vec();
+        return (status, content_type, body);
+    }
 
-        let (status, _, body) = response_for_path("/missing").expect("404 response");
-        assert_eq!(status, "404 Not Found");
-        assert_eq!(body, "not found\n");
+    #[tokio::test]
+    async fn health_and_ready_contracts_are_json_and_consistent() {
+        for path in ["/healthz", "/readyz"] {
+            let (status, content_type, body) = request(Method::GET, path).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(content_type.starts_with("application/json"));
+            let payload: serde_json::Value = serde_json::from_slice(&body).expect("health JSON");
+            assert_eq!(payload["ok"], true);
+            assert_eq!(payload["service"], "gha-indie-worker-api-server");
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_contract_exposes_worker_lease_resource() {
+        let (status, content_type, body) = request(Method::GET, "/v1/catalog").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(content_type.starts_with("application/json"));
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("catalog JSON");
+        assert_eq!(payload["resource"], "WorkerLease");
+    }
+
+    #[tokio::test]
+    async fn router_fails_closed_for_unknown_routes_and_wrong_methods() {
+        let (missing, _, _) = request(Method::GET, "/does-not-exist").await;
+        let (wrong_method, _, _) = request(Method::POST, "/healthz").await;
+        assert_eq!(missing, StatusCode::NOT_FOUND);
+        assert_eq!(wrong_method, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn stalled_and_disconnected_clients_do_not_stop_the_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move { axum::serve(listener, router()).await });
+
+        let mut stalled = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("stalled client");
+        stalled
+            .write_all(b"GET /readyz HT")
+            .await
+            .expect("partial request");
+        drop(
+            tokio::net::TcpStream::connect(address)
+                .await
+                .expect("disconnecting client"),
+        );
+
+        let mut client = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("healthy client");
+        client
+            .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("request");
+        let mut response = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_string(&mut response),
+        )
+        .await
+        .expect("a stalled client must not block others")
+        .expect("response");
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+
+        drop(stalled);
+        server.abort();
     }
 }
