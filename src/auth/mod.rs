@@ -15,6 +15,7 @@
 
 pub mod guards;
 pub mod jwt;
+pub mod membership;
 #[cfg(feature = "shared-auth")]
 pub mod shared_auth;
 
@@ -182,7 +183,13 @@ pub async fn verify(state: &AppState, token: &str) -> Result<VerifiedActor, Auth
     if let Some(authority) = state.shared_auth.as_ref() {
         configured = true;
         match authority.introspect(token).await {
-            Ok(Some(actor)) => return Ok(actor),
+            Ok(Some(actor)) => {
+                return Ok(if state.config.membership_authority {
+                    membership::resolve(&state.store, actor).await
+                } else {
+                    actor
+                })
+            }
             // An inactive or unknown token falls through to the JWT path, since
             // shared-auth federates but does not mint every accepted token.
             Ok(None) => {}

@@ -14,9 +14,11 @@
 //! declarative migration path, never from this process.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::RwLock;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{RwLock, RwLockWriteGuard};
 use uuid::Uuid;
 
 use crate::domain::embeddings::StoredEmbedding;
@@ -46,11 +48,33 @@ struct Tables {
     sync_log: Vec<CausalEnvelope>,
 }
 
+pub const SNAPSHOT_VERSION: u32 = 1;
+
+/// The durable part of the store. Indexes are rebuilt on load.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub version: u32,
+    orgs: Vec<Org>,
+    members: Vec<OrgMember>,
+    /// The digest travels beside the invitation because API responses skip it.
+    invitations: Vec<(Invitation, [u8; 32])>,
+    users: Vec<User>,
+    org_onboarding: HashMap<Uuid, OrgOnboardingState>,
+    user_onboarding: HashMap<Uuid, UserOnboardingState>,
+    runs: Vec<Run>,
+    jobs: Vec<Job>,
+    logs: Vec<LogChunk>,
+    workers: Vec<Worker>,
+    sync_log: Vec<CausalEnvelope>,
+}
+
 /// Shared application store. Cloning is cheap: it is one `Arc`.
 #[derive(Clone)]
 pub struct Store {
     tables: Arc<RwLock<Tables>>,
     deliveries: Arc<RwLock<DeliveryLedger>>,
+    /// Bumped before every write, so the persister knows when to save.
+    revision: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Store {
@@ -68,7 +92,113 @@ impl Store {
                 delivery_ttl_ms,
                 max_deliveries,
             ))),
+            revision: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    async fn write(&self) -> RwLockWriteGuard<'_, Tables> {
+        let guard = self.tables.write().await;
+        self.revision.fetch_add(1, Ordering::Release);
+        guard
+    }
+
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// A consistent copy of everything that must survive a restart, and the
+    /// revision it was taken at. Embeddings are derived data and are left out.
+    pub async fn snapshot(&self) -> (u64, Snapshot) {
+        let tables = self.tables.read().await;
+        let snapshot = Snapshot {
+            version: SNAPSHOT_VERSION,
+            orgs: tables.orgs.values().cloned().collect(),
+            members: tables.members.values().cloned().collect(),
+            invitations: tables
+                .invitations
+                .values()
+                .map(|invitation| (invitation.clone(), invitation.token_digest))
+                .collect(),
+            users: tables.users.values().cloned().collect(),
+            org_onboarding: tables.org_onboarding.clone(),
+            user_onboarding: tables.user_onboarding.clone(),
+            runs: tables.runs.values().cloned().collect(),
+            jobs: tables.jobs.values().cloned().collect(),
+            logs: tables.logs.values().cloned().collect(),
+            workers: tables.workers.values().cloned().collect(),
+            sync_log: tables.sync_log.clone(),
+        };
+        (self.revision(), snapshot)
+    }
+
+    pub async fn restore(&self, snapshot: Snapshot) {
+        let mut tables = self.tables.write().await;
+        *tables = Tables {
+            org_by_slug: snapshot
+                .orgs
+                .iter()
+                .map(|org| (org.slug.clone(), org.id))
+                .collect(),
+            orgs: snapshot.orgs.into_iter().map(|org| (org.id, org)).collect(),
+            members: snapshot
+                .members
+                .into_iter()
+                .map(|member| ((member.org_id, member.user_id), member))
+                .collect(),
+            invitations: snapshot
+                .invitations
+                .into_iter()
+                .map(|(mut invitation, digest)| {
+                    invitation.token_digest = digest;
+                    (invitation.id, invitation)
+                })
+                .collect(),
+            user_by_subject: snapshot
+                .users
+                .iter()
+                .map(|user| (user.subject.clone(), user.id))
+                .collect(),
+            users: snapshot
+                .users
+                .into_iter()
+                .map(|user| (user.id, user))
+                .collect(),
+            org_onboarding: snapshot.org_onboarding,
+            user_onboarding: snapshot.user_onboarding,
+            runs: snapshot.runs.into_iter().map(|run| (run.id, run)).collect(),
+            jobs: snapshot.jobs.into_iter().map(|job| (job.id, job)).collect(),
+            logs: snapshot
+                .logs
+                .into_iter()
+                .map(|chunk| ((chunk.job_id, chunk.sequence), chunk))
+                .collect(),
+            workers: snapshot
+                .workers
+                .into_iter()
+                .map(|mut worker| {
+                    // Counted from the previous process start, so it means
+                    // nothing now. Zero lets a silent worker expire normally.
+                    worker.last_heartbeat_ms = 0;
+                    (worker.id, worker)
+                })
+                .collect(),
+            embeddings: Vec::new(),
+            sync_log: snapshot.sync_log,
+        };
+    }
+
+    /// The organisation a caller joined first, which is the one their requests
+    /// act on.
+    pub async fn primary_membership(&self, user_id: Uuid) -> Option<(Uuid, OrgRole)> {
+        self.tables
+            .read()
+            .await
+            .members
+            .values()
+            .filter(|member| member.user_id == user_id)
+            .min_by(|a, b| (&a.joined_at, a.org_id).cmp(&(&b.joined_at, b.org_id)))
+            .map(|member| (member.org_id, member.role))
     }
 
     // ---- organisations -----------------------------------------------------
@@ -78,7 +208,7 @@ impl Store {
     }
 
     pub async fn insert_org(&self, org: Org, owner: OrgMember) {
-        let mut tables = self.tables.write().await;
+        let mut tables = self.write().await;
         tables.org_by_slug.insert(org.slug.clone(), org.id);
         tables
             .org_onboarding
@@ -92,13 +222,13 @@ impl Store {
     }
 
     pub async fn set_org_seats(&self, id: Uuid, seats: u32) {
-        if let Some(org) = self.tables.write().await.orgs.get_mut(&id) {
+        if let Some(org) = self.write().await.orgs.get_mut(&id) {
             org.seats = seats;
         }
     }
 
     pub async fn set_org_domain(&self, id: Uuid, domain: String) {
-        if let Some(org) = self.tables.write().await.orgs.get_mut(&id) {
+        if let Some(org) = self.write().await.orgs.get_mut(&id) {
             org.verified_domain = Some(domain);
         }
     }
@@ -191,8 +321,12 @@ impl Store {
             .cloned()
     }
 
+    pub async fn user(&self, id: Uuid) -> Option<User> {
+        self.tables.read().await.users.get(&id).cloned()
+    }
+
     pub async fn insert_user(&self, user: User) {
-        let mut tables = self.tables.write().await;
+        let mut tables = self.write().await;
         tables.user_by_subject.insert(user.subject.clone(), user.id);
         tables
             .user_onboarding
@@ -201,7 +335,7 @@ impl Store {
     }
 
     pub async fn set_display_name(&self, id: Uuid, display_name: String) {
-        if let Some(user) = self.tables.write().await.users.get_mut(&id) {
+        if let Some(user) = self.write().await.users.get_mut(&id) {
             user.display_name = Some(display_name);
         }
     }
@@ -254,7 +388,7 @@ impl Store {
     }
 
     pub async fn set_user_onboarding(&self, user_id: Uuid, state: UserOnboardingState) {
-        let mut tables = self.tables.write().await;
+        let mut tables = self.write().await;
         tables.user_onboarding.insert(user_id, state);
         if let Some(user) = tables.users.get_mut(&user_id) {
             user.onboarding = state;
@@ -264,7 +398,7 @@ impl Store {
     // ---- runs and jobs -----------------------------------------------------
 
     pub async fn insert_run(&self, run: Run, jobs: Vec<Job>) {
-        let mut tables = self.tables.write().await;
+        let mut tables = self.write().await;
         tables.runs.insert(run.id, run);
         for job in jobs {
             tables.jobs.insert(job.id, job);
@@ -315,7 +449,7 @@ impl Store {
         state: LifecycleState,
         updated_at: String,
     ) -> Option<Run> {
-        let mut tables = self.tables.write().await;
+        let mut tables = self.write().await;
         let run_id = {
             let job = tables.jobs.get_mut(&job_id)?;
             job.state = state;
@@ -336,7 +470,7 @@ impl Store {
     }
 
     pub async fn set_run_state(&self, run_id: Uuid, state: LifecycleState, updated_at: String) {
-        if let Some(run) = self.tables.write().await.runs.get_mut(&run_id) {
+        if let Some(run) = self.write().await.runs.get_mut(&run_id) {
             run.state = state;
             run.updated_at = updated_at;
         }
@@ -377,7 +511,7 @@ impl Store {
     // ---- workers -----------------------------------------------------------
 
     pub async fn insert_worker(&self, worker: Worker) {
-        self.tables.write().await.workers.insert(worker.id, worker);
+        self.write().await.workers.insert(worker.id, worker);
     }
 
     pub async fn worker(&self, id: Uuid) -> Option<Worker> {
@@ -405,7 +539,7 @@ impl Store {
         heartbeat_at: String,
         heartbeat_ms: u64,
     ) -> Option<Worker> {
-        let mut tables = self.tables.write().await;
+        let mut tables = self.write().await;
         let worker = tables.workers.get_mut(&id)?;
         worker.state = state;
         worker.last_heartbeat_at = heartbeat_at;
@@ -431,7 +565,7 @@ impl Store {
     // ---- embeddings --------------------------------------------------------
 
     pub async fn upsert_embeddings(&self, embeddings: Vec<StoredEmbedding>) -> usize {
-        let mut tables = self.tables.write().await;
+        let mut tables = self.write().await;
         let mut written = 0;
         for embedding in embeddings {
             let existing = tables.embeddings.iter().position(|candidate| {
@@ -468,7 +602,7 @@ impl Store {
     // ---- sync --------------------------------------------------------------
 
     pub async fn push_sync(&self, envelopes: Vec<CausalEnvelope>) -> (usize, usize) {
-        let mut tables = self.tables.write().await;
+        let mut tables = self.write().await;
         crate::domain::sync::merge(&mut tables.sync_log, envelopes)
     }
 

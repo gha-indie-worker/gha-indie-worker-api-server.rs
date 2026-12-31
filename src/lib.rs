@@ -30,6 +30,7 @@ pub mod config;
 pub mod domain;
 pub mod error;
 pub mod middleware;
+pub mod persistence;
 pub mod rate_limit;
 pub mod routes;
 pub mod server;

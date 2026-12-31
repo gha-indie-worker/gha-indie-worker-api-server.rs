@@ -98,6 +98,14 @@ async fn get_org(
 }
 
 #[derive(Debug, Serialize)]
+pub struct MemberView {
+    #[serde(flatten)]
+    pub member: OrgMember,
+    /// Empty when the authority supplied no address.
+    pub email: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct CreatedInvitation {
     #[serde(flatten)]
     pub invitation: Invitation,
@@ -172,12 +180,22 @@ async fn list_members(
     State(state): State<AppState>,
     actor: Actor,
     Path(org_id): Path<Uuid>,
-) -> Result<Json<Vec<OrgMember>>, ApiError> {
+) -> Result<Json<Vec<MemberView>>, ApiError> {
     require_scopes(&actor, &[SCOPE_ORGS_READ])?;
     let user = ensure_user(&state, &actor).await?;
     let membership = state.store.membership(org_id, user.id).await;
     require_org_role(&actor, org_id, membership, OrgRole::Billing)?;
-    Ok(Json(state.store.members(org_id).await))
+    let mut members = Vec::new();
+    for member in state.store.members(org_id).await {
+        let email = state
+            .store
+            .user(member.user_id)
+            .await
+            .and_then(|user| user.email)
+            .unwrap_or_default();
+        members.push(MemberView { member, email });
+    }
+    Ok(Json(members))
 }
 
 #[derive(Debug, serde::Deserialize)]

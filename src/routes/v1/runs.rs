@@ -242,7 +242,17 @@ async fn list_logs(
     Query(query): Query<ListLogs>,
 ) -> Result<Json<Vec<LogChunk>>, ApiError> {
     require_scopes(&actor, &[SCOPE_RUNS_READ])?;
-    owned_run(&state, &actor, run_id).await?;
+    let run = owned_run(&state, &actor, run_id).await?;
+    // The job id is caller-supplied: without this, owning any run would be
+    // enough to read another organisation's job logs.
+    let job = state
+        .store
+        .job(query.job_id)
+        .await
+        .ok_or(ApiError::NotFound)?;
+    if job.run_id != run.id {
+        return Err(ApiError::NotFound);
+    }
     Ok(Json(
         state
             .store

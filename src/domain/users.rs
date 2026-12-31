@@ -59,6 +59,8 @@ pub struct Membership {
 /// token, no provider identifiers and no internal state beyond onboarding.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Me {
+    /// The organisation this caller's requests act on, if any.
+    pub org_id: Option<Uuid>,
     pub id: Uuid,
     pub subject: String,
     pub email: Option<String>,

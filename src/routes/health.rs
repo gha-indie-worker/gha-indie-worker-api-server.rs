@@ -137,6 +137,11 @@ async fn readyz(State(state): State<AppState>) -> Response {
 /// run must not be handed traffic.
 #[cfg(feature = "db")]
 async fn database_readiness(state: &AppState) -> (bool, Option<&'static str>) {
+    if let Some(file) = state.state_file.as_ref() {
+        // A single-host deployment keeps its state in a file instead of the pool.
+        let ok = file.healthy();
+        return (ok, (!ok).then_some("the state file could not be written"));
+    }
     if !state.db.canonical_configured() {
         return (false, Some("canonical database pool is not configured"));
     }

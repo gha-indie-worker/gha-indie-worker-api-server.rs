@@ -243,7 +243,7 @@ pub const fn advance_invitation(
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Invitation {
     pub id: Uuid,
     pub org_id: Uuid,

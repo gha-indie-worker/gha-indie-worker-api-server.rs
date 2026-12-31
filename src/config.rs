@@ -143,6 +143,11 @@ pub struct ApiConfig {
     pub heartbeat_ttl: Duration,
     pub database: DatabaseConfig,
     pub shared_auth: Option<SharedAuthConfig>,
+    /// Decide tenant and scopes for plain shared-auth logins from this API's
+    /// own membership records. See [`crate::auth::membership`].
+    pub membership_authority: bool,
+    /// Where the store is kept between restarts. Unset means memory only.
+    pub state_file: Option<std::path::PathBuf>,
     pub jwt: JwtConfig,
     pub webhooks: WebhookConfig,
     pub chat: ChatConfig,
@@ -280,6 +285,8 @@ impl ApiConfig {
 
         Ok(Self {
             env,
+            membership_authority: flag(get("GHA_INDIE_WORKER_MEMBERSHIP_AUTHORITY").as_deref()),
+            state_file: get("GHA_INDIE_WORKER_STATE_FILE").map(std::path::PathBuf::from),
             bind: get("GHA_INDIE_WORKER_API_BIND").unwrap_or_else(|| "0.0.0.0:8080".to_owned()),
             tcp_bind: get("GHA_INDIE_WORKER_API_TCP_BIND"),
             nats_url: get("GHA_INDIE_WORKER_NATS_URL"),

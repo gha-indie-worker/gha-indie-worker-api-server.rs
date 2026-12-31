@@ -88,6 +88,8 @@ pub enum StartupError {
     SharedAuth(String),
     #[error("http client could not be built: {0}")]
     HttpClient(String),
+    #[error("persistence: {0}")]
+    Persistence(#[from] crate::persistence::PersistenceError),
     #[error("middleware: {0}")]
     Middleware(String),
 }
@@ -96,6 +98,7 @@ pub enum StartupError {
 pub struct AppState {
     pub config: Arc<ApiConfig>,
     pub store: Store,
+    pub state_file: Option<crate::persistence::StateFile>,
     pub jwt: JwtVerifier,
     #[cfg(feature = "shared-auth")]
     pub shared_auth: Option<crate::auth::shared_auth::SharedAuthAuthority>,
@@ -200,12 +203,17 @@ impl AppState {
             u64::try_from(config.webhooks.delivery_ttl.as_millis()).unwrap_or(3_600_000),
             config.webhooks.max_deliveries,
         );
+        let state_file = match config.state_file.clone() {
+            Some(path) => Some(crate::persistence::StateFile::open(path, &store).await?),
+            None => None,
+        };
         let jwt = JwtVerifier::new(config.jwt.clone(), http.clone());
         let ws_slots = Arc::new(Semaphore::new(config.websocket.max_connections.max(1)));
 
         Ok(Self {
             config: Arc::new(config),
             store,
+            state_file,
             jwt,
             #[cfg(feature = "shared-auth")]
             shared_auth,

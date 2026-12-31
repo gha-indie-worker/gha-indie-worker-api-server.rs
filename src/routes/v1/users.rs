@@ -56,6 +56,7 @@ async fn projection(state: &AppState, actor: &VerifiedActor, user: User) -> Me {
         })
         .collect();
     Me {
+        org_id: actor.org_id,
         id: user.id,
         subject: user.subject,
         email: user.email,

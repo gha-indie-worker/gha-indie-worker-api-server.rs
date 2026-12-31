@@ -53,6 +53,11 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error + Send
     // accepting at the same moment rather than one outliving the other.
     let (drain_tx, drain_rx) = watch::channel(false);
 
+    let persister = state
+        .state_file
+        .as_ref()
+        .map(|file| file.spawn(state.store.clone(), drain_rx.clone()));
+
     #[cfg(feature = "tcp-transport")]
     let tcp = crate::transport::tcp::spawn(state.clone(), drain_rx.clone());
     #[cfg(not(feature = "tcp-transport"))]
@@ -82,6 +87,14 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error + Send
     )
     .await?;
 
+    // Requests that finished during the drain may have written after the
+    // persister stopped, so the last word is a save from here.
+    if let (Some(handle), Some(file)) = (persister, state.state_file.as_ref()) {
+        let _ = handle.await;
+        if let Err(error) = file.save(&state.store).await {
+            tracing::error!(%error, "final state save failed");
+        }
+    }
     if let Some(handle) = tcp {
         // The TCP listener sees the same drain signal, so this is a short wait.
         if let Err(error) = handle.await {
