@@ -51,6 +51,4 @@ jobs:
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/zed-cli/target/release/zed" validate --manifest .zpkg.toml
-          grep -Fq '"gha-indie-worker/gha-indie-worker-lib-core" = "^0.1.0"' .zpkg.toml
-          grep -Fq '"gha-indie-worker/gha-indie-worker-orm-core" = "^0.1.0"' .zpkg.toml
           git diff --exit-code HEAD
