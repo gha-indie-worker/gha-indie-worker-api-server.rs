@@ -8,6 +8,8 @@ use crate::config::ApiConfig;
 use crate::error::ApiError;
 use crate::routes;
 
+const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportKind {
     Http,
@@ -135,8 +137,17 @@ fn serve_http(bind: &str) -> Result<(), ApiError> {
     println!("api Http endpoint {bind}");
 
     for connection in listener.incoming() {
-        let mut stream = connection?;
-        handle_http_connection(&mut stream)?;
+        let Ok(mut stream) = connection else {
+            continue;
+        };
+        // Setting a timeout fails when the client has already disconnected.
+        if stream.set_read_timeout(Some(CLIENT_TIMEOUT)).is_err()
+            || stream.set_write_timeout(Some(CLIENT_TIMEOUT)).is_err()
+        {
+            continue;
+        }
+        // A disconnected or slow client must not terminate the server.
+        let _ = handle_http_connection(&mut stream);
     }
 
     return Ok(());
