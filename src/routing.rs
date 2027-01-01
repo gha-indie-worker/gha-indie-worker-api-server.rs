@@ -98,16 +98,16 @@ impl RouterConfig {
         self.validate()?;
         validate_request_target(path_and_query)?;
 
-        match self.resolve_subdomain(host, path_and_query) {
-            Ok(route) => Ok(route),
-            Err(RoutingError::UnsupportedHost) if self.path_fallback_host_allowed(host)? => {
-                self.resolve_subpath(path_and_query)
-            }
-            Err(other) => Err(other),
+        // A listed host always uses path routing, also when it lies below
+        // `domain_suffix` and could be read as part of a subdomain route.
+        if self.path_fallback_host_allowed(host)? {
+            self.resolve_subpath(path_and_query)
+        } else {
+            self.resolve_subdomain(host, path_and_query)
         }
     }
 
-    pub fn resolve_subdomain(
+    fn resolve_subdomain(
         &self,
         host: &str,
         path_and_query: &str,
@@ -145,7 +145,8 @@ impl RouterConfig {
         })
     }
 
-    pub fn resolve_subpath(&self, path_and_query: &str) -> Result<RouteTarget, RoutingError> {
+    /// Does not check the host: only [`Self::resolve`] may call it, after it has.
+    fn resolve_subpath(&self, path_and_query: &str) -> Result<RouteTarget, RoutingError> {
         validate_request_target(path_and_query)?;
         let (path, query) = split_path_and_query(path_and_query);
         let prefix = self.path_prefix.trim_end_matches('/');
@@ -385,6 +386,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(route.project, "zed-pkg");
+    }
+
+    #[test]
+    fn listed_gateway_below_the_routing_suffix_uses_path_routing() {
+        let path = "/p/zed-pkg/pr-481/api/healthz";
+        for gateway in [
+            "gateway.local.indiebuild.dev",
+            "edge.gateway.local.indiebuild.dev",
+            "a.b.c.local.indiebuild.dev",
+        ] {
+            let mut config = RouterConfig::default();
+            assert_ne!(
+                config.resolve(gateway, path).map(|route| route.project),
+                Ok("zed-pkg".to_owned()),
+                "{gateway} is not listed yet"
+            );
+            config.path_fallback_hosts.push(gateway.into());
+            let route = config.resolve(gateway, path).unwrap();
+            assert_eq!(route.project, "zed-pkg", "{gateway}");
+            assert_eq!(route.upstream_path, "/healthz", "{gateway}");
+        }
     }
 
     #[test]
