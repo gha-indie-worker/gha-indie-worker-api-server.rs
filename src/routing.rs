@@ -48,8 +48,10 @@ pub struct RouterConfig {
     pub domain_suffix: String,
     pub path_prefix: String,
     /// Hosts permitted to use `/p/<project>/<session>/<service>` routing.
-    /// Keep this narrow. The default is loopback-only; a tunnel gateway must be
-    /// opted in explicitly.
+    /// Keep this narrow: the defaults are loopback names, and a tunnel gateway must
+    /// be added explicitly. This compares the `Host` header, which the client
+    /// chooses, so it does not prove that a request is local. An adapter that
+    /// listens on anything but loopback must check the connection itself.
     pub path_fallback_hosts: Vec<String>,
 }
 
@@ -155,15 +157,17 @@ impl RouterConfig {
             .and_then(|value| value.strip_prefix('/'))
             .ok_or(RoutingError::InvalidPath)?;
 
+        // Names are case-insensitive, as they are in a host.
         let mut parts = remainder.splitn(4, '/');
-        let project = parts.next().ok_or(RoutingError::MissingProject)?;
-        let session = parts.next().ok_or(RoutingError::MissingSession)?;
-        let service = parts.next().ok_or(RoutingError::MissingService)?;
+        let mut name = |missing| parts.next().map(str::to_ascii_lowercase).ok_or(missing);
+        let project = name(RoutingError::MissingProject)?;
+        let session = name(RoutingError::MissingSession)?;
+        let service = name(RoutingError::MissingService)?;
         let tail = parts.next().unwrap_or_default();
 
-        validate_label(project, RoutingError::MissingProject)?;
-        validate_label(session, RoutingError::MissingSession)?;
-        validate_label(service, RoutingError::MissingService)?;
+        validate_label(&project, RoutingError::MissingProject)?;
+        validate_label(&session, RoutingError::MissingSession)?;
+        validate_label(&service, RoutingError::MissingService)?;
 
         let upstream_path = if tail.is_empty() {
             "/".to_owned()
@@ -172,9 +176,9 @@ impl RouterConfig {
         };
 
         Ok(RouteTarget {
-            project: project.to_owned(),
-            session: session.to_owned(),
-            service: service.to_owned(),
+            project,
+            session,
+            service,
             upstream_path: append_query(upstream_path, query),
         })
     }
@@ -386,6 +390,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(route.project, "zed-pkg");
+    }
+
+    #[test]
+    fn names_ignore_case_in_both_modes_but_the_path_keeps_it() {
+        let config = RouterConfig::default();
+        let by_path = config
+            .resolve("localhost", "/p/ZED-PKG/Pr-481/API/Some/File?Q=A")
+            .unwrap();
+        let by_host = config
+            .resolve("API.ZED-PKG.Pr-481.local.indiebuild.dev", "/Some/File?Q=A")
+            .unwrap();
+        assert_eq!(by_path, by_host);
+        assert_eq!(by_path.project, "zed-pkg");
+        assert_eq!(by_path.upstream_path, "/Some/File?Q=A");
     }
 
     #[test]

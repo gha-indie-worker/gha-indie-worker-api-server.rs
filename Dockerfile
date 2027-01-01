@@ -60,5 +60,5 @@ ENV GHA_INDIE_WORKER_API_BIND=0.0.0.0:8080 \
     RUST_LOG=info
 EXPOSE 8080
 USER 65532:65532
-ENTRYPOINT ["/usr/local/bin/sops-entrypoint.sh"]
-CMD ["/usr/local/bin/gha-indie-worker-api-server"]
+# Arguments after the image name go to the server.
+ENTRYPOINT ["/usr/local/bin/sops-entrypoint.sh", "/usr/local/bin/gha-indie-worker-api-server"]
