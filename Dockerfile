@@ -12,6 +12,7 @@
 # - mount ciphertext read-only at /run/secrets/app.env at runtime;
 # - supply the age key through SOPS_AGE_KEY_FILE (preferred) or SOPS_AGE_KEY;
 # - the entrypoint decrypts only in process memory before exec'ing the server.
+# - set SOPS_REQUIRE_KEY=1 to refuse to start without the mounted file or the key.
 # Orchestrator env (including OTEL_*) wins over secrets.
 #
 # ores-otel (https://github.com/ores-otel):

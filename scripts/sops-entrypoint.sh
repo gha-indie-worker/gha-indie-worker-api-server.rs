@@ -10,6 +10,13 @@ set -eu
 : "${SOPS_SECRETS_FILE:=/run/secrets/app.env}"
 
 if [ ! -f "$SOPS_SECRETS_FILE" ]; then
+  # Secrets are optional: the server also runs without any. A deployment that
+  # needs them sets SOPS_REQUIRE_KEY=1, so that a forgotten mount is an error.
+  if [ "${SOPS_REQUIRE_KEY:-0}" = "1" ]; then
+    echo "sops-entrypoint: $SOPS_SECRETS_FILE is not mounted (SOPS_REQUIRE_KEY=1)." >&2
+    exit 1
+  fi
+  echo "sops-entrypoint: $SOPS_SECRETS_FILE is not mounted; starting without secrets" >&2
   exec "$@"
 fi
 

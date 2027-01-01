@@ -105,8 +105,9 @@ pub struct ProjectIngress {
     /// Monotonic supervisor/session generation. Zero is never a valid live
     /// generation and is rejected before a proxy plan is produced.
     pub generation: u64,
-    /// Required for Unix endpoints so the ingress process can prove the socket
-    /// is inside the trusted ores-compose runtime tree. TCP endpoints ignore it.
+    /// Required for Unix endpoints: their path must lie below it. TCP endpoints
+    /// ignore it. Only the path is compared. Before an adapter dials the socket,
+    /// it must resolve links, because one below this root can point elsewhere.
     pub unix_socket_root: Option<PathBuf>,
 }
 
