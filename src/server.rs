@@ -5,6 +5,8 @@ use crate::config::ApiConfig;
 use crate::error::ApiError;
 use crate::routes;
 use axum::{routing::get, Json, Router};
+use std::future::{Future, IntoFuture};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportKind {
@@ -97,13 +99,66 @@ pub fn router() -> Router {
         .route("/v1/catalog", get(|| async { Json(routes::v1::catalog()) }));
 }
 
-/// Serves until the listener fails. Each connection runs in its own task, so a
-/// client that stalls or disconnects cannot stop the server.
+/// How long open requests may take to finish after a stop signal. Docker kills
+/// a container 10 seconds after the signal, so this has to be shorter.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Resolves on SIGTERM or SIGINT. The handlers are installed before this
+/// returns. Without them, a server running as a container's first process
+/// ignores both signals.
+#[cfg(unix)]
+fn stop_signal() -> Result<impl Future<Output = ()> + Send + 'static, ApiError> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    return Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn stop_signal() -> Result<impl Future<Output = ()> + Send + 'static, ApiError> {
+    return Ok(async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    });
+}
+
+/// Serves until the listener fails or `stop` resolves. Each connection runs in
+/// its own task, so a client that stalls or disconnects cannot stop the server.
+/// After `stop`, open requests get `grace` to finish.
+async fn serve_until(
+    listener: tokio::net::TcpListener,
+    stop: impl Future<Output = ()> + Send + 'static,
+    grace: Duration,
+) -> Result<(), ApiError> {
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, router()).with_graceful_shutdown(async move {
+        stop.await;
+        drop(stopping);
+    });
+    let deadline = async {
+        let _ = stopped.await;
+        tokio::time::sleep(grace).await;
+    };
+
+    tokio::select! {
+        served = server.into_future() => served?,
+        () = deadline => {}
+    }
+    return Ok(());
+}
+
 async fn serve_http(bind: &str) -> Result<(), ApiError> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
+    let stop = stop_signal()?;
     println!("api Http endpoint {}", listener.local_addr()?);
-    axum::serve(listener, router()).await?;
-    return Ok(());
+    return serve_until(listener, stop, SHUTDOWN_GRACE).await;
 }
 
 pub async fn run(config: &ApiConfig) -> Result<(), ApiError> {
@@ -131,7 +186,7 @@ pub async fn run(config: &ApiConfig) -> Result<(), ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{router, startup_plan, ListenerBinding, StartupPlan, TransportKind};
+    use super::{router, serve_until, startup_plan, ListenerBinding, StartupPlan, TransportKind};
     use crate::{config::ApiConfig, error::ApiError};
     use axum::{
         body::{to_bytes, Body},
@@ -296,5 +351,44 @@ mod tests {
 
         drop(stalled);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_server_even_while_a_client_stalls() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("listener address");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_until(
+            listener,
+            async move {
+                let _ = stopped.await;
+            },
+            std::time::Duration::from_millis(200),
+        ));
+
+        let mut stalled = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("stalled client");
+        stalled
+            .write_all(b"GET /readyz HT")
+            .await
+            .expect("partial request");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!server.is_finished(), "must serve until the stop");
+
+        stop.send(()).expect("server is waiting for the stop");
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("a stalled client must not block the stop")
+            .expect("server task")
+            .expect("clean stop");
+        assert!(
+            tokio::net::TcpStream::connect(address).await.is_err(),
+            "the port must be free after the stop"
+        );
     }
 }
