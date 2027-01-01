@@ -4,7 +4,7 @@ use crate::routing::{RouteTarget, RouterConfig, RoutingError};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
-pub const RESERVED_REQUEST_HEADERS: &[&str] = &[
+const RESERVED_REQUEST_HEADERS: &[&str] = &[
     "host",
     "connection",
     "keep-alive",
@@ -15,21 +15,27 @@ pub const RESERVED_REQUEST_HEADERS: &[&str] = &[
     "transfer-encoding",
     "upgrade",
     "forwarded",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-port",
-    "x-forwarded-proto",
     "x-real-ip",
     "true-client-ip",
     "cf-connecting-ip",
     "cf-connecting-ipv6",
-    "x-ores-project",
-    "x-ores-session",
-    "x-ores-service",
-    "x-ores-generation",
-    "cf-access-authenticated-user-email",
-    "cf-access-jwt-assertion",
 ];
+
+/// Whole families that only the ingress or Cloudflare may set. Matching the prefix
+/// also covers names that nobody has listed yet, such as `x-ores-role`.
+const RESERVED_REQUEST_HEADER_PREFIXES: &[&str] = &["x-forwarded-", "x-ores-", "cf-access-"];
+
+/// Whether the HTTP adapter must drop this header from the incoming request
+/// before it adds the trusted routing and forwarding headers. It must also drop
+/// the headers that the request names in `Connection`. WebSocket Connection and
+/// Upgrade headers may then be reconstructed explicitly.
+pub fn is_reserved_request_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    RESERVED_REQUEST_HEADERS.contains(&name.as_str())
+        || RESERVED_REQUEST_HEADER_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectSession {
@@ -131,11 +137,9 @@ pub struct ProxyPlan {
     pub generation: u64,
     pub upstream: LocalUpstream,
     pub upstream_path: String,
+    /// Trusted headers to add, after removing every incoming header for which
+    /// [`is_reserved_request_header`] is true.
     pub routing_headers: Vec<(String, String)>,
-    /// The HTTP adapter must remove these case-insensitively from the incoming
-    /// request before adding trusted routing/forwarding metadata. WebSocket
-    /// Connection/Upgrade headers may then be reconstructed explicitly.
-    pub headers_to_remove: Vec<String>,
 }
 
 pub trait ProjectRuntime {
@@ -195,10 +199,6 @@ pub fn plan_request<R: ProjectRuntime>(
             ("x-ores-service".into(), route.service),
             ("x-ores-generation".into(), ingress.generation.to_string()),
         ],
-        headers_to_remove: RESERVED_REQUEST_HEADERS
-            .iter()
-            .map(|header| (*header).to_owned())
-            .collect(),
     })
 }
 
@@ -259,24 +259,38 @@ mod tests {
         assert_eq!(plan.service, "api");
         assert_eq!(plan.generation, 7);
         assert_eq!(plan.upstream_path, "/v1/packages");
-        assert!(plan.headers_to_remove.contains(&"x-ores-service".into()));
-        assert!(plan.headers_to_remove.contains(&"x-ores-generation".into()));
-        assert!(plan.headers_to_remove.contains(&"x-forwarded-for".into()));
-        for client_address in [
+        assert!(plan
+            .routing_headers
+            .contains(&("x-ores-generation".into(), "7".into())));
+    }
+
+    #[test]
+    fn client_cannot_send_headers_that_only_the_ingress_may_set() {
+        for name in [
+            "x-ores-project",
+            "x-ores-generation",
+            "x-ores-role",
+            "X-Ores-Admin",
+            "x-forwarded-for",
+            "X-Forwarded-User",
+            "cf-access-jwt-assertion",
             "x-real-ip",
             "true-client-ip",
             "cf-connecting-ip",
             "cf-connecting-ipv6",
-            "x-forwarded-port",
+            "Host",
         ] {
-            assert!(
-                plan.headers_to_remove.contains(&client_address.to_owned()),
-                "{client_address}"
-            );
+            assert!(is_reserved_request_header(name), "{name}");
         }
-        assert!(plan
-            .routing_headers
-            .contains(&("x-ores-generation".into(), "7".into())));
+        for name in [
+            "accept",
+            "authorization",
+            "cookie",
+            "x-request-id",
+            "x-oresome",
+        ] {
+            assert!(!is_reserved_request_header(name), "{name}");
+        }
     }
 
     #[test]

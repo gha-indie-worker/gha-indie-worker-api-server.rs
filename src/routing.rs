@@ -278,11 +278,12 @@ fn validate_request_target(path_and_query: &str) -> Result<(), RoutingError> {
         return Err(RoutingError::InvalidPath);
     }
 
-    // Reject percent-encoded path separators, dot segments, NUL and CR/LF.
+    // Reject percent-encoded path separators, dot segments, NUL and CR/LF, and an
+    // encoded "%", which hides any of them from a proxy that decodes once more.
     // Different proxy stacks normalize these differently; fail closed rather
     // than allow the edge, laptop router and upstream application to disagree.
     let lower = path.to_ascii_lowercase();
-    if ["%2e", "%2f", "%5c", "%00", "%0d", "%0a"]
+    if ["%2e", "%2f", "%5c", "%00", "%0d", "%0a", "%25"]
         .iter()
         .any(|needle| lower.contains(needle))
     {
@@ -425,6 +426,8 @@ mod tests {
         for target in [
             "/p/zed-pkg/pr-1/api/../admin",
             "/p/zed-pkg/pr-1/api/%2e%2e/admin",
+            "/p/zed-pkg/pr-1/api/%252e%252e/admin",
+            "/p/zed-pkg/pr-1/api/%25252E/admin",
             "/p/zed-pkg/pr-1/api/a%2fb",
             "/p/zed-pkg/pr-1/api/a\\b",
         ] {

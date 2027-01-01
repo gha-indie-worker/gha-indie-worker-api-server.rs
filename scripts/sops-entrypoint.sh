@@ -5,29 +5,36 @@
 # /run/secrets/app.env); it is never copied into the image. The age key arrives
 # at runtime through SOPS_AGE_KEY_FILE (preferred) or SOPS_AGE_KEY. Plaintext
 # exists only in this process environment before exec.
+#
+# Kubernetes and Cloud Run pass secrets as plain environment variables and give
+# neither a file nor a key, so that starts normally. Only one of the two is a
+# mistake, and the server must not start without the secrets it was meant to
+# have. SOPS_REQUIRE_KEY=1 makes both mandatory.
 set -eu
 
 : "${SOPS_SECRETS_FILE:=/run/secrets/app.env}"
 
-if [ ! -f "$SOPS_SECRETS_FILE" ]; then
-  # Secrets are optional: the server also runs without any. A deployment that
-  # needs them sets SOPS_REQUIRE_KEY=1, so that a forgotten mount is an error.
-  if [ "${SOPS_REQUIRE_KEY:-0}" = "1" ]; then
-    echo "sops-entrypoint: $SOPS_SECRETS_FILE is not mounted (SOPS_REQUIRE_KEY=1)." >&2
-    exit 1
-  fi
-  echo "sops-entrypoint: $SOPS_SECRETS_FILE is not mounted; starting without secrets" >&2
-  exec "$@"
-fi
+refuse() {
+  echo "sops-entrypoint: $1; refusing to start" >&2
+  exit 1
+}
 
-if [ -z "${SOPS_AGE_KEY:-}" ] && [ -z "${SOPS_AGE_KEY_FILE:-}" ]; then
-  if [ "${SOPS_REQUIRE_KEY:-0}" = "1" ]; then
-    echo "sops-entrypoint: no SOPS_AGE_KEY or SOPS_AGE_KEY_FILE set (SOPS_REQUIRE_KEY=1)." >&2
-    exit 1
-  fi
-  echo "sops-entrypoint: no age key supplied; starting without decrypting $SOPS_SECRETS_FILE" >&2
-  exec "$@"
-fi
+have_file=0
+have_key=0
+[ ! -f "$SOPS_SECRETS_FILE" ] || have_file=1
+[ -z "${SOPS_AGE_KEY:-}${SOPS_AGE_KEY_FILE:-}" ] || have_key=1
+
+case "$have_file$have_key" in
+  11) ;;
+  10) refuse "$SOPS_SECRETS_FILE is mounted, but neither SOPS_AGE_KEY_FILE nor SOPS_AGE_KEY is set" ;;
+  01) refuse "an age key is set, but $SOPS_SECRETS_FILE is not mounted" ;;
+  00)
+    [ "${SOPS_REQUIRE_KEY:-0}" != "1" ] ||
+      refuse "SOPS_REQUIRE_KEY=1, but $SOPS_SECRETS_FILE and the age key are missing"
+    echo "sops-entrypoint: no secrets file and no age key; using the environment as it is" >&2
+    exec "$@"
+    ;;
+esac
 
 command -v sops >/dev/null 2>&1 || { echo "sops-entrypoint: sops binary not in image" >&2; exit 1; }
 
