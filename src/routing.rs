@@ -112,6 +112,7 @@ impl RouterConfig {
         host: &str,
         path_and_query: &str,
     ) -> Result<RouteTarget, RoutingError> {
+        validate_request_target(path_and_query)?;
         let host = canonical_host(host)?;
         let suffix = self.domain_suffix.trim_matches('.').to_ascii_lowercase();
         let expected_suffix = format!(".{suffix}");
@@ -140,7 +141,7 @@ impl RouterConfig {
             project: project.to_owned(),
             session: session.to_owned(),
             service: service.to_owned(),
-            upstream_path: normalize_upstream_path(path_and_query),
+            upstream_path: path_and_query.to_owned(),
         })
     }
 
@@ -305,10 +306,6 @@ fn append_query(path: String, query: Option<&str>) -> String {
     }
 }
 
-fn normalize_upstream_path(path_and_query: &str) -> String {
-    path_and_query.to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +434,12 @@ mod tests {
                 "target={target}"
             );
         }
+        assert_eq!(
+            RouterConfig::default()
+                .resolve_subdomain("api.zed-pkg.pr-1.local.indiebuild.dev", "/a/../admin"),
+            Err(RoutingError::InvalidPath),
+            "the public entry points must agree"
+        );
     }
 
     #[test]

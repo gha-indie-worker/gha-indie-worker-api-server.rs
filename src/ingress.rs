@@ -17,7 +17,12 @@ pub const RESERVED_REQUEST_HEADERS: &[&str] = &[
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-host",
+    "x-forwarded-port",
     "x-forwarded-proto",
+    "x-real-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "cf-connecting-ipv6",
     "x-ores-project",
     "x-ores-session",
     "x-ores-service",
@@ -256,6 +261,18 @@ mod tests {
         assert!(plan.headers_to_remove.contains(&"x-ores-service".into()));
         assert!(plan.headers_to_remove.contains(&"x-ores-generation".into()));
         assert!(plan.headers_to_remove.contains(&"x-forwarded-for".into()));
+        for client_address in [
+            "x-real-ip",
+            "true-client-ip",
+            "cf-connecting-ip",
+            "cf-connecting-ipv6",
+            "x-forwarded-port",
+        ] {
+            assert!(
+                plan.headers_to_remove.contains(&client_address.to_owned()),
+                "{client_address}"
+            );
+        }
         assert!(plan
             .routing_headers
             .contains(&("x-ores-generation".into(), "7".into())));
