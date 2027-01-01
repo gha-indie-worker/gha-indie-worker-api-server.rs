@@ -49,9 +49,10 @@ fn resolve_from(
     environment: impl IntoIterator<Item = (String, String)>,
 ) -> Result<BTreeMap<String, String>, String> {
     let environment = environment.into_iter().collect::<BTreeMap<_, _>>();
-    let mut contract = NamedTempFile::new()
+    let contract = NamedTempFile::new()
         .map_err(|error| format!("cannot create embedded flags-2-env contract: {error}"))?;
     contract
+        .as_file()
         .write_all(CONTRACT.as_bytes())
         .map_err(|error| format!("cannot materialize embedded flags-2-env contract: {error}"))?;
     let path = contract
@@ -92,26 +93,27 @@ fn resolve_from(
     // not an application configuration source for this fleet. Start from the
     // explicit process environment and overlay only values actually supplied as
     // declared public flags.
-    let mut raw = environment.clone();
-    raw.extend(parsed.provided_flags);
+    let raw = environment
+        .clone()
+        .into_iter()
+        .chain(parsed.provided_flags)
+        .collect::<BTreeMap<_, _>>();
     let typed = parser
         .coerce::<serde_json::Map<String, serde_json::Value>, _>(&raw, Some(path))
         .map_err(|error| format!("flags-2-env typed configuration failed: {error}"))?;
-    let mut resolved = typed
+    // NATS endpoints can legally embed credentials. Keep that value outside
+    // argv/flags-2-env and copy it only from the process secret boundary.
+    let nats_url = environment
+        .get(NATS_URL_ENV)
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| Ok((NATS_URL_ENV.to_owned(), value.clone())));
+
+    typed
         .into_iter()
         .filter(|(_, value)| !value.is_null())
         .map(|(name, value)| scalar_string(&name, value).map(|value| (name, value)))
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-
-    // NATS endpoints can legally embed credentials. Keep that value outside
-    // argv/flags-2-env and copy it only from the process secret boundary.
-    if let Some(value) = environment.get(NATS_URL_ENV) {
-        if !value.trim().is_empty() {
-            resolved.insert(NATS_URL_ENV.to_owned(), value.clone());
-        }
-    }
-
-    Ok(resolved)
+        .chain(nats_url)
+        .collect()
 }
 
 fn scalar_string(name: &str, value: serde_json::Value) -> Result<String, String> {
@@ -119,110 +121,14 @@ fn scalar_string(name: &str, value: serde_json::Value) -> Result<String, String>
         serde_json::Value::String(value) => Ok(value),
         serde_json::Value::Bool(value) => Ok(value.to_string()),
         serde_json::Value::Number(value) => Ok(value.to_string()),
-        _ => Err(format!(
-            "flags-2-env returned a non-scalar value for {name}"
-        )),
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            Err(format!(
+                "flags-2-env returned a non-scalar value for {name}"
+            ))
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unknown_options_fail_closed_without_echoing_values() {
-        let error = resolve_from(
-            &[
-                "server".to_owned(),
-                "--definitely-unknown=do-not-echo".to_owned(),
-            ],
-            std::iter::empty(),
-        )
-        .expect_err("unknown option");
-        assert!(error.contains("--definitely-unknown"));
-        assert!(!error.contains("do-not-echo"));
-    }
-
-    #[test]
-    fn public_bind_flag_overrides_environment() {
-        let resolved = resolve_from(
-            &[
-                "server".to_owned(),
-                "--gha-indie-worker-api-bind=127.0.0.1:9090".to_owned(),
-            ],
-            [(
-                "GHA_INDIE_WORKER_API_BIND".to_owned(),
-                "127.0.0.1:8080".to_owned(),
-            )],
-        )
-        .expect("public bind override");
-
-        assert_eq!(
-            resolved
-                .get("GHA_INDIE_WORKER_API_BIND")
-                .map(String::as_str),
-            Some("127.0.0.1:9090")
-        );
-    }
-
-    #[test]
-    fn nats_url_is_environment_only() {
-        let credentialed = "nats://worker:synthetic-credential@nats.internal:4222";
-        let resolved = resolve_from(
-            &["server".to_owned()],
-            [(NATS_URL_ENV.to_owned(), credentialed.to_owned())],
-        )
-        .expect("environment-only NATS URL");
-        assert_eq!(
-            resolved.get(NATS_URL_ENV).map(String::as_str),
-            Some(credentialed)
-        );
-
-        let error = resolve_from(
-            &[
-                "server".to_owned(),
-                format!("--gha-indie-worker-nats-url={credentialed}"),
-            ],
-            std::iter::empty(),
-        )
-        .expect_err("NATS URL must not be accepted through argv");
-        assert!(error.contains("--gha-indie-worker-nats-url"));
-        assert!(!error.contains("synthetic-credential"));
-    }
-
-    #[test]
-    fn blank_nats_url_is_not_materialized() {
-        let resolved = resolve_from(
-            &["server".to_owned()],
-            [(NATS_URL_ENV.to_owned(), "   ".to_owned())],
-        )
-        .expect("blank NATS URL");
-
-        assert!(!resolved.contains_key(NATS_URL_ENV));
-    }
-
-    #[test]
-    fn plaintext_dotenv_is_not_a_runtime_source() {
-        const SOURCE: &str = include_str!("flags.rs");
-        let production = SOURCE.split("#[cfg(test)]").next().unwrap_or(SOURCE);
-        assert!(!production.contains("parsed.dotenv"));
-        assert!(!production.contains("dotenv_overrides"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn invalid_utf8_process_inputs_fail_closed_without_panicking() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let bad = OsString::from_vec(vec![0xff]);
-        assert_eq!(
-            utf8_arguments([bad.clone()]).expect_err("invalid argv must fail"),
-            "command-line arguments must be valid UTF-8"
-        );
-        assert_eq!(
-            utf8_environment([(OsString::from("KEY"), bad)])
-                .expect_err("invalid env value must fail"),
-            "environment variable values must be valid UTF-8"
-        );
-    }
-}
+#[path = "tests/flags.rs"]
+mod tests;

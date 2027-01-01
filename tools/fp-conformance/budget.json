@@ -1,12 +1,10 @@
 {
-  "budget": {
-    "RS003": 1
-  },
+  "budget": {},
   "stats": {
     "dart": 0,
-    "files": 14,
-    "lines": 156,
-    "rust": 14,
+    "files": 18,
+    "lines": 1218,
+    "rust": 18,
     "ts": 0
   },
   "version": "1.0.0"
