@@ -12,11 +12,16 @@
     nats-transport = []
 
     [dependencies]
+    axum = { version = "0.8.9", features = ["http1", "json", "tokio"] }
     flags2env = { version = "0.1.0", git = "https://github.com/flags-2-env/flags-2-env", rev = "d7bad9ea7dfc657653368237e08903514cdca1ec" }
     serde = { version = "1", features = ["derive"] }
     serde_json = "1"
     tempfile = "3"
     thiserror = "2"
+    tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+    [dev-dependencies]
+    tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
